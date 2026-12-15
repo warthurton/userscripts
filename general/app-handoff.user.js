@@ -28,7 +28,6 @@
   const IGNORED_DOMAINS_KEY = "appHandoff_ignoredDomains";
   const ALWAYS_OPEN_DOMAINS_KEY = "appHandoff_alwaysOpenDomains";
   const SNOOZED_DOMAINS_KEY = "appHandoff_snoozedDomains";
-  const CLOSE_DEADLINE_KEY = "appHandoff_closeDeadline";
   // Keys written by the earlier "Opener First Visit Button" script.
   const LEGACY_KEYS = {
     [IGNORED_DOMAINS_KEY]: "openerFirstVisit_ignoredDomains",
@@ -111,10 +110,13 @@
       if (raw === undefined && LEGACY_KEYS[key]) {
         raw = await GM.getValue(LEGACY_KEYS[key]);
       }
-      return raw === undefined ? fallbackValue : JSON.parse(raw);
+      if (raw !== undefined) {
+        return JSON.parse(raw);
+      }
     } catch (error) {
       console.warn(LOG_PREFIX, "GM.getValue failed, using localStorage", error);
     }
+    // GM has nothing: a failed GM.setValue may have stored the value here.
     try {
       const raw = localStorage.getItem(key);
       return raw === null ? fallbackValue : JSON.parse(raw);
@@ -148,6 +150,26 @@
   const persistSites = () => saveStoredJson(SITES_KEY, sites);
   const persistIgnoredDomains = () => saveStoredJson(IGNORED_DOMAINS_KEY, [...ignoredDomains]);
 
+  // Each change is applied to what is stored now, not to the copy loaded when
+  // this page started, so edits made in another tab are not overwritten.
+  async function updateSettings(change) {
+    const latest = sanitizeSettings(await loadStoredJson(SETTINGS_KEY, {}));
+    settings = sanitizeSettings(change(latest));
+    await persistSettings();
+  }
+
+  async function updateSites(change) {
+    sites = change(await loadSites());
+    await persistSites();
+  }
+
+  async function updateIgnoredDomains(change) {
+    const latest = await loadDomainList(IGNORED_DOMAINS_KEY);
+    change(latest);
+    ignoredDomains = latest;
+    await persistIgnoredDomains();
+  }
+
   // Maps domain to the epoch ms when its snooze ends; expired entries are dropped.
   async function loadSnoozedDomains() {
     const stored = await loadStoredJson(SNOOZED_DOMAINS_KEY, {});
@@ -166,20 +188,28 @@
   }
 
   // The tab object persists across navigations within one tab, which is what
-  // "first time seen in the current tab" needs.
+  // "first time seen in the current tab" needs. It is private to this script,
+  // unlike sessionStorage, which the page itself can read and write.
+  let tabState = {};
+
   async function loadTabState() {
     try {
       const tab = await GM.getTab();
-      return { tab: tab || {}, isAvailable: true };
+      tabState = tab && typeof tab === "object" ? tab : {};
+      return true;
     } catch (error) {
       console.warn(LOG_PREFIX, "GM.getTab failed", error);
-      return { tab: {}, isAvailable: false };
+      tabState = {};
+      return false;
     }
   }
 
-  async function saveTabState(tab) {
+  // Merges into the in-memory copy and sends it on right away, so callers that
+  // cannot wait (a link tap) still persist before the page is suspended.
+  async function updateTabState(patch) {
+    tabState = { ...tabState, ...patch };
     try {
-      await GM.saveTab(tab);
+      await GM.saveTab(tabState);
     } catch (error) {
       console.warn(LOG_PREFIX, "GM.saveTab failed", error);
     }
@@ -187,33 +217,30 @@
 
   // Cancelling the close means the user wants to stay, so auto-open must not
   // pull them back to the app on every page of this domain in this tab.
-  async function markStayInTab(domain) {
-    const { tab } = await loadTabState();
-    const stayDomains = new Set(Array.isArray(tab.stayDomains) ? tab.stayDomains : []);
+  function markStayInTab(domain) {
+    const stayDomains = new Set(Array.isArray(tabState.stayDomains) ? tabState.stayDomains : []);
     stayDomains.add(domain);
-    await saveTabState({ ...tab, stayDomains: [...stayDomains] });
+    return updateTabState({ stayDomains: [...stayDomains] });
   }
 
-  // sessionStorage is per tab, so a reload of this tab can still honor the deadline.
-  function readCloseDeadline() {
-    try {
-      const deadline = Number(sessionStorage.getItem(CLOSE_DEADLINE_KEY));
-      return Number.isFinite(deadline) && deadline > 0 ? deadline : null;
-    } catch (error) {
+  // A pending tab close: when it is due, whether it came from an automatic launch
+  // that must be confirmed by the tab going to the background, and whether that
+  // has been seen. Kept so a reload of this tab still honors it.
+  function readCloseState() {
+    const state = tabState.closeState;
+    const deadline = state ? Number(state.deadline) : NaN;
+    if (!Number.isFinite(deadline) || deadline <= 0) {
       return null;
     }
+    return {
+      deadline,
+      requireHandoff: state.requireHandoff === true,
+      hiddenSeen: state.hiddenSeen === true,
+    };
   }
 
-  function writeCloseDeadline(deadline) {
-    try {
-      if (deadline === null) {
-        sessionStorage.removeItem(CLOSE_DEADLINE_KEY);
-      } else {
-        sessionStorage.setItem(CLOSE_DEADLINE_KEY, String(deadline));
-      }
-    } catch (error) {
-      console.warn(LOG_PREFIX, "sessionStorage unavailable", error);
-    }
+  function writeCloseState(state) {
+    return updateTabState({ closeState: state });
   }
 
   // ── Apps (handlers) ───────────────────────────────────────────────
@@ -408,14 +435,14 @@
   }
 
   async function saveSiteRule(rule) {
-    sites = sites.filter(existing => existing.domain !== rule.domain).concat(rule);
-    ignoredDomains.delete(rule.domain);
-    await persistSites();
-    await persistIgnoredDomains();
+    await updateSites(list =>
+      list.filter(existing => existing.domain !== rule.domain).concat(rule)
+    );
+    await updateIgnoredDomains(domains => domains.delete(rule.domain));
   }
 
   function closeCurrentTab() {
-    writeCloseDeadline(null);
+    writeCloseState(null);
     if (typeof GM !== "undefined" && typeof GM.closeTab === "function") {
       GM.closeTab();
       return;
@@ -501,7 +528,27 @@
     return link;
   }
 
+  // The bar currently on screen; a new one replaces it and stops its timers.
+  let activeUi = null;
+
+  // Stops everything a bar has running: the auto-hide, the target chooser's
+  // countdown and any tab-close countdown.
+  function stopUiFlows(ui) {
+    clearTimeout(ui.hideTimeoutId);
+    clearInterval(ui.chooserIntervalId);
+    ui.cancelCountdown?.();
+  }
+
+  function disposeUi(ui) {
+    ui.isDisposed = true;
+    stopUiFlows(ui);
+    ui.bar.remove();
+  }
+
   function createBar(infoText) {
+    if (activeUi) {
+      disposeUi(activeUi);
+    }
     document.getElementById(BAR_ID)?.remove();
 
     const edge =
@@ -545,7 +592,10 @@
       baseInfoText: infoText,
       hideTimeoutId: null,
       chooserIntervalId: null,
+      cancelCountdown: null,
+      isDisposed: false,
     };
+    activeUi = ui;
 
     const configButton = createActionButton("Config", "#48484a", () => showConfigPanel(ui));
     configButton.style.cssText += ";flex:none;padding:4px 10px;font-size:12px";
@@ -716,15 +766,16 @@
     });
   }
 
-  // Used by the reload prompt, a missing target and a failed launch.
-  function showChangeTargetChooser(ui, context) {
+  // Used by the reload prompt, a missing target and a failed launch. Cancel goes
+  // back to whichever bar opened it.
+  function showChangeTargetChooser(ui, context, onCancel = () => restorePrompt(ui, context)) {
     showTargetChooser(ui, {
       prompt: `Choose a new target for ${context.domain}.`,
       onPick: handler => {
         saveSiteTarget(context, handler);
         handleOpenTap(ui);
       },
-      onCancel: () => restorePrompt(ui, context),
+      onCancel,
     });
   }
 
@@ -755,7 +806,7 @@
         handleOpenTap(ui)
       ),
       createActionButton("Choose new target", "#30d158", () =>
-        showChangeTargetChooser(ui, context)
+        showChangeTargetChooser(ui, context, () => showLaunchFailed(ui, context, handler))
       ),
     ];
     if (context.rule) {
@@ -858,8 +909,7 @@
     });
 
     async function save() {
-      const candidate = {
-        ...settings,
+      const changes = {
         position: positionSelect.value,
         defaultHandlerId: defaultAppSelect.value,
         closeTabAfterOpen: close.checkbox.checked,
@@ -870,10 +920,9 @@
           showMessage(`${label}: minimum is ${min}.`);
           return;
         }
-        candidate[key] = value;
+        changes[key] = value;
       }
-      settings = sanitizeSettings(candidate);
-      await persistSettings();
+      await updateSettings(latest => ({ ...latest, ...changes }));
       showMessage("Saved. Position applies on the next page load.", false);
     }
 
@@ -912,9 +961,11 @@
         showMessage("Tick Default on another target before deleting this one.");
         return;
       }
-      settings.handlers = settings.handlers.filter(existing => existing.id !== handler.id);
       const affectedSites = sites.filter(rule => rule.handlerId === handler.id).length;
-      await persistSettings();
+      await updateSettings(latest => ({
+        ...latest,
+        handlers: latest.handlers.filter(existing => existing.id !== handler.id),
+      }));
       showMessage(
         `Deleted ${handler.name}. ${affectedSites} site(s) used it and will ask for a new target on their next visit.`,
         false
@@ -930,8 +981,7 @@
         renderList();
         return;
       }
-      settings.defaultHandlerId = handler.id;
-      await persistSettings();
+      await updateSettings(latest => ({ ...latest, defaultHandlerId: handler.id }));
       showMessage(`${handler.name} is now the default target.`, false);
       renderList();
     }
@@ -1030,13 +1080,13 @@
 
         const id = existing ? existing.id : `app-${Date.now().toString(36)}`;
         const saved = { id, ...handler };
-        settings.handlers = existing
-          ? settings.handlers.map(item => (item.id === id ? saved : item))
-          : [...settings.handlers, saved];
-        if (defaultToggle.checkbox.checked) {
-          settings.defaultHandlerId = id;
-        }
-        await persistSettings();
+        await updateSettings(latest => ({
+          ...latest,
+          handlers: existing
+            ? latest.handlers.map(item => (item.id === id ? saved : item))
+            : [...latest.handlers, saved],
+          defaultHandlerId: defaultToggle.checkbox.checked ? id : latest.defaultHandlerId,
+        }));
         formHost.replaceChildren();
         showMessage(`Saved ${name}.`, false);
         renderList();
@@ -1083,6 +1133,16 @@
       if (!domain) {
         return showMessage("Enter a domain like example.com.");
       }
+      // Ignoring a parent domain also silences its subdomains, so a rule here
+      // would never apply. An exact ignore is replaced by saving the rule.
+      const parentIgnore = [...ignoredDomains].find(
+        ignored => ignored !== domain && domainMatches(ignored, domain)
+      );
+      if (parentIgnore) {
+        return showMessage(
+          `${domain} is covered by the ignored domain ${parentIgnore}. Remove that ignore first.`
+        );
+      }
       await saveSiteRule({
         domain,
         handlerId: appSelect.value,
@@ -1099,14 +1159,12 @@
     }
 
     async function removeRule(rule) {
-      sites = sites.filter(existing => existing.domain !== rule.domain);
-      await persistSites();
+      await updateSites(list => list.filter(existing => existing.domain !== rule.domain));
       renderLists();
     }
 
     async function unignore(domain) {
-      ignoredDomains.delete(domain);
-      await persistIgnoredDomains();
+      await updateIgnoredDomains(domains => domains.delete(domain));
       renderLists();
     }
 
@@ -1166,7 +1224,9 @@
   }
 
   function showConfigPanel(ui) {
-    clearTimeout(ui.hideTimeoutId);
+    // Nothing may launch or close the tab while settings are being edited.
+    stopUiFlows(ui);
+    writeCloseState(null);
     ui.bar.querySelector("[data-config-panel]")?.remove();
     ui.actions.style.display = "none";
 
@@ -1211,13 +1271,17 @@
   // The tab is usually backgrounded while the system prompt and the app are up,
   // which suspends timers. Checking the clock on every tick and on resume closes
   // the tab as soon as JavaScript runs again after the deadline. With
-  // requireHandoff, a tab that never went to the background is left open because
-  // the automatic launch was probably blocked.
-  function startCloseCountdown(deadline, ui, { requireHandoff = false, onNoHandoff } = {}) {
-    clearTimeout(ui.hideTimeoutId);
-    clearInterval(ui.chooserIntervalId);
+  // requireHandoff, a tab that never went to the background is left alone and
+  // onNoHandoff runs, because the automatic launch was probably blocked. With
+  // shouldClose off, only that launch check runs and the tab is never closed.
+  function startCloseCountdown(
+    deadline,
+    ui,
+    { requireHandoff = false, onNoHandoff, hiddenSeen = false, shouldClose = true } = {}
+  ) {
+    stopUiFlows(ui);
     let isCancelled = false;
-    let wasHidden = document.hidden;
+    let wasHidden = hiddenSeen;
     let intervalId = null;
 
     function stop() {
@@ -1225,35 +1289,54 @@
       clearInterval(intervalId);
       document.removeEventListener("visibilitychange", checkDeadline);
       window.removeEventListener("pageshow", checkDeadline);
+      ui.cancelCountdown = null;
     }
+    ui.cancelCountdown = stop;
 
-    const cancelButton = createActionButton("Cancel close", "#ff453a", () => {
-      stop();
-      writeCloseDeadline(null);
-      markStayInTab(location.hostname.toLowerCase());
-      hideBar(ui);
-    });
+    const cancelButton = createActionButton(
+      shouldClose ? "Cancel close" : "Dismiss",
+      "#ff453a",
+      () => {
+        stop();
+        if (shouldClose) {
+          writeCloseState(null);
+          markStayInTab(location.hostname.toLowerCase());
+        }
+        hideBar(ui);
+      }
+    );
     setActions(ui, [cancelButton]);
 
     function checkDeadline() {
       if (isCancelled) {
         return;
       }
-      if (document.hidden) {
+      if (document.hidden && !wasHidden) {
         wasHidden = true;
+        if (shouldClose) {
+          writeCloseState({ deadline, requireHandoff, hiddenSeen: true });
+        }
       }
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) {
         stop();
         if (requireHandoff && !wasHidden) {
-          writeCloseDeadline(null);
+          writeCloseState(null);
           onNoHandoff?.();
           return;
         }
-        closeCurrentTab();
+        if (shouldClose) {
+          closeCurrentTab();
+        } else {
+          setInfoText(ui, "Opened.");
+          setActions(ui, []);
+          ui.hideTimeoutId = setTimeout(() => hideBar(ui), 2000);
+        }
         return;
       }
-      cancelButton.textContent = `Cancel close (${Math.ceil(remainingMs / 1000)}s)`;
+      if (shouldClose) {
+        cancelButton.textContent = `Cancel close (${Math.ceil(remainingMs / 1000)}s)`;
+      }
     }
 
     document.addEventListener("visibilitychange", checkDeadline);
@@ -1262,27 +1345,53 @@
     checkDeadline();
   }
 
-  function beginCloseCountdown(ui, countdownOptions) {
-    if (!settings.closeTabAfterOpen) {
+  // Fixes the deadline and, when the tab will close, persists it. Runs at the
+  // moment of the tap or launch, because the page may be suspended right after.
+  function prepareClose(requireHandoff) {
+    const deadline = Date.now() + settings.closeDelaySec * 1000;
+    if (settings.closeTabAfterOpen) {
+      writeCloseState({ deadline, requireHandoff, hiddenSeen: false });
+    }
+    return deadline;
+  }
+
+  function beginCloseCountdown(ui, countdownOptions, deadline) {
+    const shouldClose = settings.closeTabAfterOpen;
+    if (!shouldClose && !countdownOptions.requireHandoff) {
       setInfoText(ui, "Opened.");
       setActions(ui, []);
       ui.hideTimeoutId = setTimeout(() => hideBar(ui), 2000);
       return;
     }
-    const deadline = Date.now() + settings.closeDelaySec * 1000;
-    writeCloseDeadline(deadline);
-    startCloseCountdown(deadline, ui, countdownOptions);
+    startCloseCountdown(deadline, ui, { ...countdownOptions, shouldClose });
   }
 
-  // The link's own default action performs the navigation; the UI swap is
+  // The link's own default action performs the navigation; only the UI swap is
   // deferred so it cannot interfere with that.
   function handleOpenTap(ui) {
-    setTimeout(() => beginCloseCountdown(ui), 0);
+    const deadline = prepareClose(false);
+    setTimeout(() => beginCloseCountdown(ui, {}, deadline), 0);
   }
 
+  // A launch from a background tab cannot be told apart from a successful
+  // handoff, so it waits until the tab is visible.
   function launchAutomatically(ui, handler, countdownOptions) {
+    if (document.hidden) {
+      const launchWhenVisible = () => {
+        if (document.hidden) {
+          return;
+        }
+        document.removeEventListener("visibilitychange", launchWhenVisible);
+        if (!ui.isDisposed) {
+          launchAutomatically(ui, handler, countdownOptions);
+        }
+      };
+      document.addEventListener("visibilitychange", launchWhenVisible);
+      return;
+    }
+    const deadline = prepareClose(countdownOptions.requireHandoff === true);
     window.location.href = buildAppUrl(handler, location.href);
-    beginCloseCountdown(ui, countdownOptions);
+    beginCloseCountdown(ui, countdownOptions, deadline);
   }
 
   // Keeps the matching rule's domain (and so its subdomain coverage) when one exists.
@@ -1304,18 +1413,15 @@
   }
 
   async function deleteSiteTarget(ui, { rule }) {
-    sites = sites.filter(existing => existing.domain !== rule.domain);
-    await persistSites();
+    await updateSites(list => list.filter(existing => existing.domain !== rule.domain));
     setInfoText(ui, `Deleted the saved target for ${rule.domain}.`);
     setActions(ui, []);
     ui.hideTimeoutId = setTimeout(() => hideBar(ui), 2500);
   }
 
   async function ignoreDomain(domain, ui) {
-    ignoredDomains.add(domain);
-    sites = sites.filter(rule => rule.domain !== domain);
-    await persistIgnoredDomains();
-    await persistSites();
+    await updateIgnoredDomains(domains => domains.add(domain));
+    await updateSites(list => list.filter(rule => rule.domain !== domain));
     hideBar(ui);
   }
 
@@ -1403,15 +1509,33 @@
   async function main() {
     console.log(LOG_PREFIX, "running on", location.hostname);
     await loadState();
+    const isTabStateAvailable = await loadTabState();
 
+    // Adding the hash to the open page does not reload it, so watch for that too.
+    window.addEventListener("hashchange", () => {
+      if (location.hash.includes(CONFIG_HASH)) {
+        showConfigPanel(createBar("App Handoff settings"));
+      }
+    });
     if (location.hash.includes(CONFIG_HASH)) {
       showConfigPanel(createBar("App Handoff settings"));
       return;
     }
 
-    const pendingDeadline = readCloseDeadline();
-    if (pendingDeadline !== null) {
-      startCloseCountdown(pendingDeadline, createBar(SHOW_DEBUG ? "Resuming close countdown" : ""));
+    const pendingClose = readCloseState();
+    if (pendingClose && pendingClose.requireHandoff && !pendingClose.hiddenSeen) {
+      // The page was reloaded before an automatic launch was confirmed, so it is
+      // unknown whether the app opened. Closing the tab could lose the page.
+      await writeCloseState(null);
+    } else if (pendingClose) {
+      startCloseCountdown(
+        pendingClose.deadline,
+        createBar(SHOW_DEBUG ? "Resuming close countdown" : ""),
+        {
+          requireHandoff: pendingClose.requireHandoff,
+          hiddenSeen: pendingClose.hiddenSeen,
+        }
+      );
       return;
     }
 
@@ -1430,17 +1554,15 @@
     const isOrphaned = Boolean(rule) && !settings.handlers.some(item => item.id === rule.handlerId);
     const isAlwaysOpen = Boolean(rule && rule.autoOpen) && !isOrphaned;
     const snoozedDomains = await loadSnoozedDomains();
-    const { tab, isAvailable: isTabStateAvailable } = await loadTabState();
 
-    const seenDomains = new Set(Array.isArray(tab.seenDomains) ? tab.seenDomains : []);
-    const stayDomains = new Set(Array.isArray(tab.stayDomains) ? tab.stayDomains : []);
+    const seenDomains = new Set(Array.isArray(tabState.seenDomains) ? tabState.seenDomains : []);
+    const stayDomains = new Set(Array.isArray(tabState.stayDomains) ? tabState.stayDomains : []);
     const isFirstSeenInTab = !seenDomains.has(domain);
-    const repeatCount = tab.lastUrl === location.href ? (tab.repeatCount || 0) + 1 : 1;
+    const repeatCount = tabState.lastUrl === location.href ? (tabState.repeatCount || 0) + 1 : 1;
     const isRefreshPrompt = repeatCount >= settings.refreshThreshold;
 
     seenDomains.add(domain);
-    await saveTabState({
-      ...tab,
+    await updateTabState({
       seenDomains: [...seenDomains],
       lastUrl: location.href,
       repeatCount: isRefreshPrompt ? 0 : repeatCount,
@@ -1464,9 +1586,7 @@
 
     // A rule whose target was deleted must be fixed before anything is launched.
     if (isOrphaned) {
-      if (isFirstSeenInTab || isRefreshPrompt || isDebugForced) {
-        showOrphanedTargetBar(context);
-      }
+      showOrphanedTargetBar(context);
       return;
     }
 
@@ -1481,10 +1601,15 @@
       return;
     }
 
+    // A tap-only target cannot be launched for the user, so its Run button is
+    // offered on every page of the domain unless they chose to stay.
+    const isRunOnlyPage = isAlwaysOpen && isTapOnlyHandler(handler) && !stayDomains.has(domain);
+
     // The snooze only mutes the first-visit bar, never the refresh prompt.
     const shouldPrompt =
       isRefreshPrompt ||
       isDebugForced ||
+      isRunOnlyPage ||
       (isFirstSeenInTab && (isAlwaysOpen || !context.isSnoozed));
     if (!shouldPrompt) {
       console.log(LOG_PREFIX, "nothing to show", { domain, repeatCount });
